@@ -1,7 +1,15 @@
-"""Supervised Segmentation Loss for DTCR-U-Net.
+"""Supervised loss for Task 1, the segmentation head (paper Eq. 8, extended).
 
-Implements Dice Loss and Hybrid BCE + Dice Loss as described in Section 3.1.2
-(Equation 8) of the DTCR-U-Net paper.
+The paper trains the segmentation head with Soft Dice only. Our pipeline uses
+Dice + binary cross-entropy (BCE), the standard compound loss for medical
+segmentation (e.g. nnU-Net):
+
+* Dice measures overlap, so it is insensitive to the huge number of
+  background pixels (lesion is well under 1 % of a CT slice).
+* BCE gives every pixel a well-behaved gradient, which stabilises early
+  training when Dice is still close to zero.
+
+`bce_weight = 0` gives back the paper's pure Dice loss.
 """
 
 import torch
@@ -10,23 +18,26 @@ import torch.nn.functional as F
 
 
 class DiceLoss(nn.Module):
-    """Soft Dice Loss for binary segmentation (Eq. 8 of the paper)."""
+    """Soft Dice loss, 1 - (2|P.T| + s) / (|P| + |T| + s), with three ways to pool a batch."""
 
     MODES = ("batch", "slice", "hybrid")
 
     def __init__(self, smooth: float = 1.0, mode: str = "hybrid"):
         """
         Args:
-            smooth: Additive constant (epsilon in Eq. 8).
-            mode: How Dice is aggregated over a batch.
-                "batch": pool all pixels of the batch, then one ratio. Robust on
-                    lesion-free slices, but weights each lesion by its pixel count,
-                    so a 20 px nodule next to a 3000 px consolidation barely counts.
-                "slice": one Dice per slice, averaged. Every lesion counts equally,
-                    but on a lesion-free slice a few false-positive pixels cost ~1.0.
-                "hybrid" (default): mean of "batch" over all slices and "slice" over
-                    the slices that contain lesion. Small lesions get their own term,
-                    while false positives on empty slices are still priced by pixel mass.
+            smooth: Additive constant s; avoids 0/0 and makes an empty prediction
+                on an empty slice score a perfect Dice of 1.
+            mode: How the Dice of a batch is computed.
+                "batch": all pixels of the batch pooled into one ratio. Robust on
+                    lesion-free slices, but a lesion counts in proportion to its
+                    pixel count, so a 20 px nodule next to a 3000 px consolidation
+                    barely matters.
+                "slice": one Dice per slice, then averaged. Every lesion counts
+                    equally, but on a lesion-free slice a few false-positive pixels
+                    already cost a full point of loss.
+                "hybrid" (used): the mean of "batch" (all slices) and "slice"
+                    (lesion slices only). Small lesions get their own term while
+                    false positives on empty slices are still priced by area.
         """
         super().__init__()
         if mode not in self.MODES:
@@ -35,15 +46,16 @@ class DiceLoss(nn.Module):
         self.mode = mode
 
     def _dice(self, p: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
-        inter = (p * t).sum(dim=1)
-        card = p.sum(dim=1) + t.sum(dim=1)
-        return (2.0 * inter + self.smooth) / (card + self.smooth)
+        """Row-wise soft Dice of flattened (N, pixels) probability and target tensors."""
+        intersection = (p * t).sum(dim=1)
+        cardinality = p.sum(dim=1) + t.sum(dim=1)
+        return (2.0 * intersection + self.smooth) / (cardinality + self.smooth)
 
     def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         """
         Args:
-            pred: Predicted probabilities of shape (B, 1, H, W).
-            target: Ground truth binary mask of shape (B, 1, H, W).
+            pred: Predicted probabilities, (B, 1, H, W).
+            target: Binary ground-truth mask, (B, 1, H, W).
         """
         p = torch.clamp(pred.float(), 0.0, 1.0).reshape(pred.size(0), -1)
         t = target.float().reshape(target.size(0), -1)
@@ -51,7 +63,6 @@ class DiceLoss(nn.Module):
         batch_loss = 1.0 - self._dice(p.reshape(1, -1), t.reshape(1, -1)).mean()
         if self.mode == "batch":
             return batch_loss
-
         if self.mode == "slice":
             return (1.0 - self._dice(p, t)).mean()
 
@@ -62,29 +73,8 @@ class DiceLoss(nn.Module):
         return 0.5 * (batch_loss + slice_loss)
 
 
-class FocalLoss(nn.Module):
-    """Focal Loss for binary segmentation handling severe class imbalance."""
-
-    def __init__(self, alpha: float = 0.75, gamma: float = 2.0):
-        super().__init__()
-        self.alpha = alpha
-        self.gamma = gamma
-
-    def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        bce_loss = F.binary_cross_entropy_with_logits(logits, target, reduction="none")
-        probs = torch.sigmoid(logits)
-        p_t = probs * target + (1.0 - probs) * (1.0 - target)
-        alpha_factor = self.alpha * target + (1.0 - self.alpha) * (1.0 - target)
-        focal_weight = alpha_factor * (1.0 - p_t) ** self.gamma
-        return (focal_weight * bce_loss).mean()
-
-
 class SupervisedSegLoss(nn.Module):
-    """Supervised Segmentation Loss matching Eq. 8 of the DTCR-U-Net paper.
-
-    Primary objective is Soft Dice Loss per Eq. 8 with weight 1.0.
-    Optionally allows combining with BCE/Focal loss if requested.
-    """
+    """L_seg = dice_weight * Dice + bce_weight * BCE, computed from the head's logits."""
 
     def __init__(
         self,
@@ -92,38 +82,34 @@ class SupervisedSegLoss(nn.Module):
         dice_weight: float = 1.0,
         smooth: float = 1.0,
         pos_weight: float = 1.0,
-        use_focal: bool = False,
         dice_mode: str = "hybrid",
-        focal_alpha: float = 0.75,
-        focal_gamma: float = 2.0,
     ):
+        """
+        Args:
+            bce_weight: Weight of the BCE term (1.0 in our runs; 0.0 = paper's pure Dice).
+            dice_weight: Weight of the Dice term.
+            smooth: Dice smoothing constant.
+            pos_weight: Extra BCE weight on lesion pixels (1.0 = plain BCE, used in our runs).
+            dice_mode: Dice pooling mode, see `DiceLoss`.
+        """
         super().__init__()
         self.bce_weight = bce_weight
         self.dice_weight = dice_weight
-        self.use_focal = use_focal
-        self.register_buffer("pw", torch.tensor([pos_weight]))
+        self.pos_weight = pos_weight
         self.dice_loss = DiceLoss(smooth=smooth, mode=dice_mode)
-        if use_focal:
-            self.focal_loss = FocalLoss(alpha=focal_alpha, gamma=focal_gamma)
 
     def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         """
         Args:
-            logits: Unnormalized logits from segmentation head f1(x) of shape (B, 1, H, W).
-            target: Ground truth binary mask of shape (B, 1, H, W).
+            logits: Raw (pre-sigmoid) output of the segmentation head f1, (B, 1, H, W).
+            target: Binary ground-truth mask, (B, 1, H, W).
         """
-        probs = torch.sigmoid(logits)
-        dice = self.dice_loss(probs, target)
-
+        loss = self.dice_weight * self.dice_loss(torch.sigmoid(logits), target)
         if self.bce_weight > 0:
-            if self.use_focal:
-                bce = self.focal_loss(logits, target)
-            else:
-                if self.pw.item() != 1.0:
-                    pw = self.pw.to(device=logits.device, dtype=logits.dtype)
-                    bce = F.binary_cross_entropy_with_logits(logits, target, pos_weight=pw)
-                else:
-                    bce = F.binary_cross_entropy_with_logits(logits, target)
-            return self.bce_weight * bce + self.dice_weight * dice
-
-        return self.dice_weight * dice
+            # The *_with_logits form fuses sigmoid and log for numerical stability.
+            pos_weight = None
+            if self.pos_weight != 1.0:
+                pos_weight = torch.tensor([self.pos_weight], device=logits.device, dtype=logits.dtype)
+            bce = F.binary_cross_entropy_with_logits(logits, target, pos_weight=pos_weight)
+            loss = loss + self.bce_weight * bce
+        return loss
