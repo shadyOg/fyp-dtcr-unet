@@ -1,16 +1,21 @@
-"""Encoder module and building blocks for DTCR-U-Net."""
+"""Basic convolution blocks of the U-Net encoder."""
+
+from typing import Optional
 
 import torch
 import torch.nn as nn
 
 
 class ConvBlock(nn.Module):
-    """(Conv2D 3x3 => BatchNorm => ReLU) * 2 with padding=1."""
+    """Two 3x3 convolutions, each followed by BatchNorm and ReLU (the standard U-Net block).
 
-    def __init__(self, in_channels: int, out_channels: int, mid_channels: int = None):
+    padding=1 keeps the spatial size unchanged. The convolutions have no bias
+    because the BatchNorm that follows has its own shift parameter.
+    """
+
+    def __init__(self, in_channels: int, out_channels: int, mid_channels: Optional[int] = None):
         super().__init__()
-        if mid_channels is None:
-            mid_channels = out_channels
+        mid_channels = mid_channels or out_channels
         self.block = nn.Sequential(
             nn.Conv2d(in_channels, mid_channels, kernel_size=3, padding=1, bias=False),
             nn.BatchNorm2d(mid_channels),
@@ -25,7 +30,7 @@ class ConvBlock(nn.Module):
 
 
 class EncoderBlock(nn.Module):
-    """Downscaling with MaxPool2d then ConvBlock."""
+    """One encoder stage: 2x2 max-pool (halves H and W) followed by a ConvBlock."""
 
     def __init__(self, in_channels: int, out_channels: int):
         super().__init__()
