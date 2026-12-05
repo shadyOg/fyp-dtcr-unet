@@ -1,4 +1,13 @@
-"""PyTorch Dataset & DataLoader for DTCR-U-Net."""
+"""PyTorch Dataset and DataLoaders: turn the preprocessed .npy slices into training batches.
+
+For each slice the dataset returns the image, the lesion mask and the level-set
+target T(y), which is recomputed from the mask *after* augmentation so the two
+targets always describe the same (possibly rotated or zoomed) lesion.
+
+File names follow '<dataset>_<case>_s<slice>.npy' (e.g. 'lidc_LIDC-IDRI-0072_s41.npy'),
+from which the source dataset and the patient are read; every split and every
+metric works on whole patients, never on loose slices.
+"""
 
 import math
 import random
@@ -24,13 +33,14 @@ def parse_stem(stem: str) -> Tuple[str, str]:
 class DualTaskDataset(Dataset):
     """PyTorch Dataset loading preprocessed CT slices and building dual-task targets.
 
-    Returns:
-        image: FloatTensor (1, H, W) in [0, 1].
+    Each item is a dict:
+        image: FloatTensor (C, H, W) in [0, 1]; C = 3 for 2.5D (slice above, slice, slice below).
         mask: FloatTensor (1, H, W) binary segmentation target. All zeros for
             unlabeled training samples: their annotation is never read (Section 4.2).
         level_set: FloatTensor (1, H, W) level set target T(y), computed from the
             (augmented) mask so both targets always agree.
         is_labeled: BoolTensor, whether the ground truth may be used.
+        stem, patient_id, dataset: identifiers used for patient-level metrics.
     """
 
     def __init__(
@@ -225,10 +235,10 @@ class DualTaskDataset(Dataset):
 
 
 class TwoStreamBatchSampler(torch.utils.data.Sampler):
-    """Two-stream batch sampler for semi-supervised training.
+    """Batch sampler for semi-supervised training (only used when labeled_ratio < 1).
 
-    Every batch holds a fixed number of labeled and unlabeled slices, so the
-    supervised losses always anchor the consistency term.
+    Every batch holds a fixed number of labelled (primary) and unlabelled
+    (secondary) slices, so the supervised losses always anchor the consistency term.
     """
 
     def __init__(
@@ -242,9 +252,10 @@ class TwoStreamBatchSampler(torch.utils.data.Sampler):
         self.secondary_indices = secondary_indices
         self.secondary_batch_size = secondary_batch_size
         self.primary_batch_size = batch_size - secondary_batch_size
-        assert self.primary_batch_size > 0, "Batch size must be greater than secondary batch size"
-        assert len(self.primary_indices) > 0, "Primary indices cannot be empty"
-        assert len(self.secondary_indices) > 0, "Secondary indices cannot be empty"
+        if self.primary_batch_size <= 0:
+            raise ValueError("batch_size must be larger than secondary_batch_size")
+        if not primary_indices or not secondary_indices:
+            raise ValueError("both index streams need at least one sample")
 
     def __iter__(self):
         def stream(indices: List[int]):
@@ -284,11 +295,16 @@ def get_dataloaders(
     image_size: Optional[int] = None,
     balance_power: float = 0.0,
 ) -> Tuple[DataLoader, DataLoader, DataLoader]:
-    """Create Train, Val, and Test DataLoaders.
+    """Create the train, validation and test DataLoaders.
+
+    Training batches are drawn in one of three ways:
+        labeled_ratio < 1    TwoStreamBatchSampler (half labelled, half unlabelled per batch)
+        balance_power > 0    WeightedRandomSampler, dataset-balanced (our runs: p = 0.5)
+        otherwise            plain shuffling
 
     Validation and test keep every extracted slice (lesion slices and their
     context slices) so that patient-level metrics also count false positives
-    on lesion-free slices.
+    on lesion-free slices. They are never augmented.
     """
     train_ds = DualTaskDataset(
         data_dir=data_dir,
