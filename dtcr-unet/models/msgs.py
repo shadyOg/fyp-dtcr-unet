@@ -1,8 +1,18 @@
-"""Multi-Scale Global Spatial (MSGS) Module for DTCR-U-Net.
+"""Multi-Scale Global Spatial (MSGS), second stage of the MSAA attention (paper Sec. 3.2.3, Eqs. 17-21).
 
-Implements Spatial Scaled Dot-Product Self-Attention and Multi-Scale Convolutional
-Filter Fusion (3x3, 5x5, 7x7) as described in Section 3.2.3 (Equations 17-21)
-of the DTCR-U-Net paper.
+CCE decided *which channels* matter; MSGS decides *where* in the image to look.
+
+Steps:
+  1. Spatial self-attention: each of the 16 x 16 = 256 grid positions attends to
+     every other position, so a lesion in one lung can be related to similar
+     texture anywhere else in the slice (global context that plain convolutions,
+     with their local receptive field, do not have).
+  2. Residual connection from the input (projected to C = 128 channels).
+  3. Multi-scale filtering: parallel 3x3, 5x5 and 7x7 convolutions capture
+     small, medium and large structures; their outputs are mixed with learnable
+     softmax weights alpha_s.
+
+Input (B, 512, 16, 16) from CCE -> output (B, 128, 16, 16).
 """
 
 import torch
@@ -10,90 +20,75 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-class MultiScaleGlobalSpatial(nn.Module):
-    """MSGS Module: captures cross-scale spatial dependencies and multi-scale spatial features."""
+def _conv_bn_relu(channels: int, kernel_size: int) -> nn.Sequential:
+    """Same-size k x k convolution + BatchNorm + ReLU."""
+    return nn.Sequential(
+        nn.Conv2d(channels, channels, kernel_size=kernel_size, padding=kernel_size // 2, bias=False),
+        nn.BatchNorm2d(channels),
+        nn.ReLU(inplace=True),
+    )
 
-    def __init__(
-        self,
-        in_channels: int = 512,  # C_sigma from CCE
-        out_channels: int = 128, # Target projection dimension C
-    ):
+
+class MultiScaleGlobalSpatial(nn.Module):
+    """Spatial self-attention followed by learnable 3/5/7 multi-scale convolution fusion."""
+
+    def __init__(self, in_channels: int = 512, out_channels: int = 128):
+        """
+        Args:
+            in_channels: Channels of the CCE output (C_sigma = 512).
+            out_channels: Working channel count C (128).
+        """
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
 
-        # 1x1 convolutions for Qs, Ks, Vs generation (Eq. 17)
+        # 1x1 convolutions producing queries, keys and values (Eq. 17)
         self.q_conv = nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False)
         self.k_conv = nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False)
         self.v_conv = nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False)
 
-        # Residual shortcut projection
+        # Shortcut: projects the 512-channel input to 128 so it can be added (Eq. 20)
         self.res_proj = nn.Sequential(
             nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False),
             nn.BatchNorm2d(out_channels),
         )
 
-        # Multi-scale convolutional filter kernels: 3x3, 5x5, 7x7 (Eq. 21)
-        self.conv3x3 = nn.Sequential(
-            nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1, bias=False),
-            nn.BatchNorm2d(out_channels),
-            nn.ReLU(inplace=True),
-        )
-        self.conv5x5 = nn.Sequential(
-            nn.Conv2d(out_channels, out_channels, kernel_size=5, padding=2, bias=False),
-            nn.BatchNorm2d(out_channels),
-            nn.ReLU(inplace=True),
-        )
-        self.conv7x7 = nn.Sequential(
-            nn.Conv2d(out_channels, out_channels, kernel_size=7, padding=3, bias=False),
-            nn.BatchNorm2d(out_channels),
-            nn.ReLU(inplace=True),
-        )
-
-        # Learnable multi-scale fusion weights alpha_s (Eq. 21)
-        self.scale_weights = nn.Parameter(torch.ones(3) / 3.0)
+        # Parallel multi-scale filters (Eq. 21)
+        self.conv3x3 = _conv_bn_relu(out_channels, 3)
+        self.conv5x5 = _conv_bn_relu(out_channels, 5)
+        self.conv7x7 = _conv_bn_relu(out_channels, 7)
+        self.scale_weights = nn.Parameter(torch.ones(3) / 3.0)   # alpha_s, start equal
 
     def forward(self, f_cce: torch.Tensor) -> torch.Tensor:
         """
         Args:
-            f_cce: Channel-enhanced feature map from CCE of shape (B, C_sigma, H, W).
+            f_cce: CCE output, (B, 512, H, W).
 
         Returns:
-            F_multi_MSGS: Multi-scale spatial-enhanced feature map of shape (B, out_channels, H, W).
+            F_MSGS, (B, 128, H, W).
         """
-        # Force entire spatial attention in FP32 to prevent GradScaler
-        # overflow/underflow death spiral in both forward AND backward passes.
-        with torch.amp.autocast(device_type='cuda', enabled=False):
+        # float32 for the attention, as in CCE (softmax over float16 overflows)
+        with torch.amp.autocast(device_type="cuda", enabled=False):
             f_cce = f_cce.float()
-            b, c, h, w = f_cce.shape
+            b, _, h, w = f_cce.shape
             n = h * w
 
-            # 1. 1x1 conv transformations (Eq. 17)
-            q_s = self.q_conv(f_cce).view(b, self.out_channels, n)  # (B, C, N)
-            k_s = self.k_conv(f_cce).view(b, self.out_channels, n)  # (B, C, N)
-            v_s = self.v_conv(f_cce).view(b, self.out_channels, n)  # (B, C, N)
+            # 1. Spatial attention (Eqs. 17-19): similarity between every pair of positions
+            q_s = self.q_conv(f_cce).view(b, self.out_channels, n)       # (B, C, N)
+            k_s = self.k_conv(f_cce).view(b, self.out_channels, n)
+            v_s = self.v_conv(f_cce).view(b, self.out_channels, n)
+            sim = torch.bmm(q_s.transpose(1, 2), k_s) / (self.out_channels ** 0.5)   # (B, N, N)
+            m_s = F.softmax(sim, dim=-1)
 
-            # 2. Scaled Dot-Product Spatial Similarity matrix M_s (Eq. 19)
-            scale = float(self.out_channels) ** 0.5
-            sim_s = torch.bmm(q_s.transpose(1, 2), k_s) / scale
-            sim_s_max = torch.max(sim_s, dim=-1, keepdim=True)[0]
-            m_s = F.softmax(sim_s - sim_s_max, dim=-1)  # (B, N, N)
+            # 2. Weighted sum of values + residual (Eq. 20)
+            attended = torch.bmm(v_s, m_s.transpose(1, 2)).view(b, self.out_channels, h, w)
+            f_msgs = attended + self.res_proj(f_cce)
 
-            # 3. Spatial attention weighting and residual connection (Eq. 20)
-            attended_s = torch.bmm(v_s, m_s.transpose(1, 2)).view(b, self.out_channels, h, w)
-            residual = self.res_proj(f_cce)
-            f_msgs = attended_s + residual  # (B, C, H, W)
-
-            # 4. Multi-scale convolutional filter fusion (3x3, 5x5, 7x7) (Eq. 21)
-            feat_3 = self.conv3x3(f_msgs)
-            feat_5 = self.conv5x5(f_msgs)
-            feat_7 = self.conv7x7(f_msgs)
-
-            norm_weights = F.softmax(self.scale_weights, dim=0)
-            f_multi_msgs = (
-                norm_weights[0] * feat_3 +
-                norm_weights[1] * feat_5 +
-                norm_weights[2] * feat_7
+            # 3. Multi-scale fusion with softmax-normalised weights (Eq. 21)
+            alpha = F.softmax(self.scale_weights, dim=0)
+            f_multi = (
+                alpha[0] * self.conv3x3(f_msgs)
+                + alpha[1] * self.conv5x5(f_msgs)
+                + alpha[2] * self.conv7x7(f_msgs)
             )
-
-        return f_multi_msgs
+        return f_multi
