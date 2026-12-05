@@ -1,4 +1,9 @@
-"""Evaluate several trained checkpoints alone and as an ensemble.
+"""Evaluate several trained checkpoints alone and as an ensemble (mean of their probabilities).
+
+Ensembling = averaging the predictions of independently trained models (here
+the same network trained with two random seeds). Their errors are partly
+independent, so the average is usually more accurate and more stable than
+either model alone; it is a standard way to squeeze out extra accuracy.
 
 Each model runs at its own input size; its lesion probabilities are resized back
 to the resolution the data was preprocessed at, so all members and the ensemble
@@ -25,19 +30,8 @@ import torch.nn.functional as F
 from tqdm import tqdm
 
 from data.datasets import get_dataloaders
-from utils import choose_threshold, load_model_from_checkpoint, predict_probs
-
-THRESHOLDS = tuple(round(0.10 + 0.05 * i, 2) for i in range(17))   # 0.10 ... 0.90
-
-
-def _metrics(c: np.ndarray) -> Dict[str, float]:
-    tp, fp, fn, tn = c
-    return {
-        "dice": 100.0 * 2 * tp / max(2 * tp + fp + fn, 1.0),
-        "sensitivity": 100.0 * tp / max(tp + fn, 1.0),
-        "specificity": 100.0 * tn / max(tn + fp, 1.0),
-        "accuracy": 100.0 * (tp + tn) / max(tp + tn + fp + fn, 1.0),
-    }
+from utils import SWEEP_THRESHOLDS as THRESHOLDS
+from utils import choose_threshold, confusion_metrics, load_model_from_checkpoint, predict_probs
 
 
 @torch.no_grad()
@@ -88,7 +82,8 @@ def collect_counts(members: List[Tuple[str, torch.nn.Module, dict]], loader, dev
 
 
 def summarise(per_patient_counts: Dict[str, np.ndarray], datasets: Dict[str, str], t_index: int) -> Dict:
-    per_patient = {pid: _metrics(c[t_index]) for pid, c in per_patient_counts.items()}
+    """Patient-level metrics (mean, std, per dataset, per patient) at threshold THRESHOLDS[t_index]."""
+    per_patient = {pid: confusion_metrics(*c[t_index]) for pid, c in per_patient_counts.items()}
     out = {}
     for k in ("dice", "sensitivity", "specificity", "accuracy"):
         vals = [m[k] for m in per_patient.values()]
@@ -102,14 +97,19 @@ def summarise(per_patient_counts: Dict[str, np.ndarray], datasets: Dict[str, str
 
 
 def sweep(per_patient_counts: Dict[str, np.ndarray]) -> Dict[str, float]:
+    """Mean patient Dice at every threshold: {"0.10": dice, ..., "0.90": dice}."""
     return {
-        f"{t:.2f}": float(np.mean([_metrics(c[j])["dice"] for c in per_patient_counts.values()]))
+        f"{t:.2f}": float(np.mean([confusion_metrics(*c[j])["dice"] for c in per_patient_counts.values()]))
         for j, t in enumerate(THRESHOLDS)
     }
 
 
 def run_ensemble(checkpoints: List[str], data_dir: str, out_dir: str, batch_size: int = 8,
                  device: str = "cuda" if torch.cuda.is_available() else "cpu", num_workers: int = 2) -> Dict:
+    """Score every checkpoint and their ensemble; thresholds from validation, metrics on test.
+
+    Writes ensemble_metrics.json to `out_dir` and returns the same dictionary.
+    """
     dev = torch.device(device)
     os.makedirs(out_dir, exist_ok=True)
 
