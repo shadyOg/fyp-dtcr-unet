@@ -1,69 +1,73 @@
-"""Multi-Scale Skip Connection (MsSC) Scheme for DTCR-U-Net.
+"""Multi-Scale Skip Connection (MsSC) (paper Sec. 3.3, Eqs. 27-30).
 
-Implements Cascade, Residual, and Dense skip connectivity across hierarchical
-encoder-decoder stages as described in Section 3.3 (Equations 27-30) of the paper,
-optimized with 1x1 channel projection before upsampling to preserve GPU memory.
+A plain U-Net passes each encoder stage straight to the decoder stage of the
+same size. MsSC instead builds each skip from three neighbouring encoder
+scales, which narrows the "semantic gap" between shallow encoder features
+(edges, texture) and deep decoder features (what is lesion):
+
+    inputs:  F_low  (target scale, decides the output size)
+             F_mid  (a neighbouring scale)
+             F_high (the coarser, more semantic scale)
+
+    dense    = Conv3x3( concat(resize(F_low), resize(F_mid), resize(F_high)) )   Eq. 29
+    residual = proj(F_low) + H(resize(F_high))                                  Eq. 28
+    output   = a1 * Conv3x3(dense) + a2 * Conv5x5(dense) + residual             Eq. 30
+
+The weights a1, a2 are learnable (softmax-normalised). Every input is first
+reduced to out_channels / 3 channels with a 1x1 conv and only then resized:
+cheaper in memory than resizing the full-width maps.
 """
+
+from typing import List, Sequence
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import List
 
 
 class MultiScaleSkipConnection(nn.Module):
-    """MsSC Block: bridges semantic gap by fusing hierarchical encoder features with decoder."""
+    """Builds one decoder skip from several encoder scales (dense + residual + multi-scale conv)."""
 
-    def __init__(
-        self,
-        in_channels_list: List[int],  # e.g., [F_low, F_mid, F_high]
-        out_channels: int,
-    ):
+    def __init__(self, in_channels_list: Sequence[int], out_channels: int):
         """
         Args:
-            in_channels_list: Channel counts of the multi-scale features being routed.
-            out_channels: Output channel dimension after skip fusion.
+            in_channels_list: Channels of the routed features [F_low, ..., F_high];
+                F_low (first) sets the output resolution.
+            out_channels: Channels of the skip passed to the decoder.
         """
         super().__init__()
         self.out_channels = out_channels
+        share = out_channels // len(in_channels_list)   # channels each input keeps in the concat
 
-        # 1x1 projections to reduce channels before upsampling (saves huge VRAM)
+        # 1x1 reduction of each input to `share` channels (skipped if it is already that narrow)
         self.channel_projs = nn.ModuleList([
             nn.Sequential(
-                nn.Conv2d(in_c, out_channels // len(in_channels_list), kernel_size=1, bias=False),
-                nn.BatchNorm2d(out_channels // len(in_channels_list)),
+                nn.Conv2d(in_c, share, kernel_size=1, bias=False),
+                nn.BatchNorm2d(share),
                 nn.ReLU(inplace=True),
-            ) if in_c > out_channels // len(in_channels_list) else nn.Identity()
+            ) if in_c > share else nn.Identity()
             for in_c in in_channels_list
         ])
+        concat_channels = sum(min(in_c, share) for in_c in in_channels_list)
 
-        # Calculate effective concatenated channels after projections
-        proj_channels = [
-            out_channels // len(in_channels_list) if in_c > out_channels // len(in_channels_list) else in_c
-            for in_c in in_channels_list
-        ]
-        total_proj_channels = sum(proj_channels)
-
-        # Dense connection fusion conv F(Concat([...])) (Eq. 29 & 30)
+        # Dense fusion F(concat(...)) (Eq. 29)
         self.dense_conv = nn.Sequential(
-            nn.Conv2d(total_proj_channels, out_channels, kernel_size=3, padding=1, bias=False),
+            nn.Conv2d(concat_channels, out_channels, kernel_size=3, padding=1, bias=False),
             nn.BatchNorm2d(out_channels),
             nn.ReLU(inplace=True),
         )
 
-        # High-level residual transform H(F_high) (Eq. 28 & 30)
+        # Residual paths (Eq. 28): H(F_high) and a channel match for F_low
         self.high_transform = nn.Sequential(
             nn.Conv2d(in_channels_list[-1], out_channels, kernel_size=1, bias=False),
             nn.BatchNorm2d(out_channels),
         )
-
-        # Low-level shortcut alignment
         self.low_proj = nn.Sequential(
             nn.Conv2d(in_channels_list[0], out_channels, kernel_size=1, bias=False),
             nn.BatchNorm2d(out_channels),
         ) if in_channels_list[0] != out_channels else nn.Identity()
 
-        # Multi-scale refinement convs with adaptive weights alpha_i (Eq. 30)
+        # Multi-scale refinement with adaptive weights (Eq. 30)
         self.conv3x3 = nn.Sequential(
             nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1, bias=False),
             nn.BatchNorm2d(out_channels),
@@ -74,46 +78,29 @@ class MultiScaleSkipConnection(nn.Module):
             nn.BatchNorm2d(out_channels),
             nn.ReLU(inplace=True),
         )
-
         self.alpha = nn.Parameter(torch.ones(2) / 2.0)
+
+    @staticmethod
+    def _resize(x: torch.Tensor, size) -> torch.Tensor:
+        return x if x.shape[2:] == size else F.interpolate(x, size=size, mode="bilinear", align_corners=True)
 
     def forward(self, features: List[torch.Tensor]) -> torch.Tensor:
         """
         Args:
-            features: List of tensors [F_low, ..., F_high] from encoder/decoder.
-                      Target spatial size is taken from features[0] (F_low).
+            features: [F_low, ..., F_high]; the output has F_low's height and width.
 
         Returns:
-            F_out: Skip-connected feature map of shape (B, out_channels, H_low, W_low).
+            Skip feature map, (B, out_channels, H_low, W_low).
         """
-        target_size = (features[0].shape[2], features[0].shape[3])
+        size = features[0].shape[2:]
 
-        # 1. Project channels first, then resample to match F_low spatial resolution
-        aligned_features = []
-        for proj, feat in zip(self.channel_projs, features):
-            projected = proj(feat)
-            if (projected.shape[2], projected.shape[3]) != target_size:
-                aligned_features.append(F.interpolate(projected, size=target_size, mode="bilinear", align_corners=True))
-            else:
-                aligned_features.append(projected)
+        # Dense path (Eq. 29): reduce channels, bring to F_low's size, concatenate, fuse
+        aligned = [self._resize(proj(f), size) for proj, f in zip(self.channel_projs, features)]
+        f_dense = self.dense_conv(torch.cat(aligned, dim=1))
 
-        f_low = features[0]
-        f_high = features[-1]
-        if (f_high.shape[2], f_high.shape[3]) != target_size:
-            f_high = F.interpolate(f_high, size=target_size, mode="bilinear", align_corners=True)
+        # Residual path (Eq. 28)
+        f_res = self.low_proj(features[0]) + self.high_transform(self._resize(features[-1], size))
 
-        # 2. Dense connection (Eq. 29)
-        f_concat = torch.cat(aligned_features, dim=1)  # Concat([F_low, F_mid, F_high])
-        f_dense = self.dense_conv(f_concat)
-
-        # 3. Residual connections (Eq. 28)
-        f_res = self.low_proj(f_low) + self.high_transform(f_high)
-
-        # 4. Multi-scale aggregation with adaptive weighting (Eq. 30)
-        c3 = self.conv3x3(f_dense)
-        c5 = self.conv5x5(f_dense)
-        alpha_norm = F.softmax(self.alpha, dim=0)
-
-        f_out = alpha_norm[0] * c3 + alpha_norm[1] * c5 + f_res
-
-        return f_out
+        # Multi-scale aggregation (Eq. 30)
+        alpha = F.softmax(self.alpha, dim=0)
+        return alpha[0] * self.conv3x3(f_dense) + alpha[1] * self.conv5x5(f_dense) + f_res
