@@ -1,15 +1,27 @@
-"""Data Preprocessing Pipeline for DTCR-U-Net (paper Section 4.1).
+"""Offline preprocessing: raw CT volumes + annotations -> 2D .npy training slices (run once).
+
+Supported sources:
+    MosMedData       NIfTI CT + NIfTI lesion masks (50 annotated COVID-19 studies)
+    LIDC-IDRI        DICOM CT + XML nodule outlines drawn by up to 4 radiologists
+    COVID-19-CT-Seg  NIfTI CT + infection masks (optional, NOT used in our hybrid)
 
 For every annotated CT volume:
-  1. Load it and bring it to one canonical orientation (LPS), so MosMedData,
-     LIDC-IDRI and COVID-19-CT-Seg slices all look the same way up.
-  2. Keep each slice that contains annotated lesion plus its `context` adjacent
-     slices above and below.
-  3. Window to [0, 1], contrast-enhance (CLAHE), resize to 256 x 256.
-  4. Split at patient level 6:2:2 into train / val / test.
+  1. Load it and reorient it to LPS, so every dataset is stored the same way up.
+     (LIDC only: rasterise the radiologists' XML outlines into a 3D mask first.)
+  2. Select the slices that contain lesion plus `context` neighbours above and below.
+  3. Crop a square box around the lungs (more pixels for the lesions).
+  4. Window to [-1000, 400] HU -> [0, 1], apply CLAHE contrast enhancement.
+  5. Stack each slice with its two neighbours (2.5D, 3 channels) and resize
+     to `--size` (512 in our runs).
+  6. Assign whole patients to train / val / test (6:2:2) and save
+     images/<stem>.npy (float16, 3 x H x W) and masks/<stem>.npy (uint8, H x W).
 
-Which training patients are treated as unlabeled is decided at training time by
-`data.datasets.DualTaskDataset` (per dataset, per patient, seeded), not here.
+Which training patients count as unlabelled is decided at training time
+(data/datasets.py), not here, so one preprocessing run serves every experiment.
+
+Usage:
+    python data/preprocessing.py --mosmed <dir> --lidc <dir> --out data/processed --size 512 \
+        --max-patients 100 --extra-lidc-train 200
 """
 
 import argparse
@@ -25,12 +37,6 @@ import cv2
 import numpy as np
 from sklearn.model_selection import train_test_split
 from tqdm import tqdm
-
-try:  # imported as data.preprocessing
-    from .level_set import compute_level_set
-except ImportError:  # run as a script: python data/preprocessing.py
-    from level_set import compute_level_set
-
 
 # --------------------------------------------------------------------------- #
 # Slice-level helpers
@@ -169,9 +175,15 @@ def split_cases(
     return lookup
 
 
+# Sub-folders written for every split. The level-set target is not stored: the
+# Dataset recomputes it from the (augmented) mask on the fly.
+OUTPUT_SUBDIRS = ("images", "masks")
+
+
 def make_output_dirs(out_path: Path) -> None:
+    """Create <out>/{train,val,test}/{images,masks}."""
     for split in ("train", "val", "test"):
-        for sub in ("images", "masks", "level_sets"):
+        for sub in OUTPUT_SUBDIRS:
             os.makedirs(out_path / split / sub, exist_ok=True)
 
 
@@ -221,7 +233,7 @@ def lung_bbox(
     Lungs are the air (< -400 HU) regions that do not touch the image border;
     outside air does. The box is widened to contain every annotated lesion, padded
     by `margin`, and made square so the later resize keeps the aspect ratio.
-    Cropping before resizing to 256 x 256 spends the pixels on the lungs instead of
+    Cropping before resizing to the output size spends the pixels on the lungs instead of
     the table and the air around the patient: small lesions get larger on the input.
 
     Returns None (keep the full slice) when no plausible lung region is found or
@@ -297,12 +309,11 @@ def save_case_slices(
             channels.append(resize_slice(sl, target_size, is_mask=False))
         image = np.stack(channels, axis=0)
         mask_resized = resize_slice(mask_zyx[idx, y0:y1, x0:x1], target_size, is_mask=True)
-        lsf_map = compute_level_set(mask_resized)
 
+        # float16 halves the disk and RAM footprint; 3 decimal digits are plenty for [0, 1] images.
         stem = f"{stem_prefix}_s{idx}"
         np.save(split_dir / "images" / f"{stem}.npy", image.astype(np.float16))
         np.save(split_dir / "masks" / f"{stem}.npy", mask_resized.astype(np.uint8))
-        np.save(split_dir / "level_sets" / f"{stem}.npy", lsf_map.astype(np.float16))
         saved += 1
         with_lesion += int(mask_resized.any())
         c = lesion_contrast(image[half].astype(np.float32), mask_resized)
@@ -411,7 +422,6 @@ def process_mosmed_dataset(
     context_slices: int = 2,
     test_ratio: float = 0.2,
     val_ratio: float = 0.2,
-    labeled_ratio: float = 1.0,  # unused: the labeled subset is chosen at training time
     seed: int = 42,
 ) -> Dict:
     """Preprocess the 50 annotated MosMedData studies with a patient-level 6:2:2 split."""
@@ -492,7 +502,6 @@ def process_covid19_dataset(
     context_slices: int = 2,
     test_ratio: float = 0.2,
     val_ratio: float = 0.2,
-    labeled_ratio: float = 0.4,  # unused: the labeled subset is chosen at training time
     seed: int = 42,
 ) -> Dict:
     """Preprocess COVID-19-CT-Seg (infection masks) with a patient-level split."""
@@ -517,7 +526,11 @@ def process_covid19_dataset(
 # --------------------------------------------------------------------------- #
 
 def _find_ct_series_folder(patient_path: Path) -> Optional[str]:
-    """Find the DICOM CT series folder under a patient directory."""
+    """First folder under a patient directory that holds a DICOM series of more than 10 slices.
+
+    LIDC patient folders can also contain X-ray studies (1-2 files); requiring more
+    than 10 .dcm files picks the CT series.
+    """
     import SimpleITK as sitk
     for root, dirs, files in os.walk(patient_path):
         dcm_files = [f for f in files if f.endswith(".dcm")]
@@ -655,7 +668,6 @@ def process_lidc_dataset(
     context_slices: int = 2,
     test_ratio: float = 0.2,
     val_ratio: float = 0.2,
-    labeled_ratio: float = 1.0,  # unused: the labeled subset is chosen at training time
     seed: int = 42,
     extra_train_patients: int = 0,
 ) -> Dict:
@@ -672,7 +684,7 @@ def process_lidc_dataset(
       1. Load the 3D CT volume from its DICOM series (SimpleITK)
       2. Match it to its XML annotation via SeriesInstanceUID
       3. Rasterize radiologist contours into a 3D mask (majority vote)
-      4. Reorient to LPS, keep nodule slices (+context), window, CLAHE, resize, save
+      4. Reorient to LPS, keep nodule slices (+context), crop, window, CLAHE, resize, save
 
     `max_patients` counts patients that actually yield annotated nodules, so the
     requested number of usable cases is reached whenever the data allows it. These
@@ -797,7 +809,7 @@ def process_lidc_dataset(
 
             # Stage first: the 6:2:2 split is drawn over the patients that turned out usable.
             staging = staging_root / patient_id
-            for sub in ("images", "masks", "level_sets"):
+            for sub in OUTPUT_SUBDIRS:
                 os.makedirs(staging / sub, exist_ok=True)
             saved, with_lesion, contrast = save_case_slices(
                 ct_zyx, mask_zyx, indices, f"lidc_{patient_id}", staging, target_size
@@ -821,7 +833,7 @@ def process_lidc_dataset(
     for patient_id in kept_ids:
         split_name = split_lookup[patient_id]
         staging = staging_root / patient_id
-        for sub in ("images", "masks", "level_sets"):
+        for sub in OUTPUT_SUBDIRS:
             for f in (staging / sub).iterdir():
                 shutil.move(str(f), str(out_path / split_name / sub / f.name))
         saved, with_lesion = saved_by_patient[patient_id]
@@ -851,14 +863,14 @@ def process_lidc_dataset(
 
 
 def main():
+    """Command-line entry point; each dataset flag that is given is processed into --out."""
     parser = argparse.ArgumentParser(description="Preprocess CT datasets for DTCR-U-Net")
     parser.add_argument("--mosmed", default=None, help="Path to MosMed dataset directory")
     parser.add_argument("--lidc", default=None, help="Path to LIDC-IDRI dataset directory (raw DICOM + XML)")
     parser.add_argument("--covid19", default=None, help="Path to COVID-19-CT-Seg dataset directory")
     parser.add_argument("--out", default="data/processed", help="Output directory for processed .npy files")
-    parser.add_argument("--size", type=int, default=256, help="Target image size (256 per Section 4.1)")
+    parser.add_argument("--size", type=int, default=256, help="Output slice size in pixels (paper: 256; our runs: 512)")
     parser.add_argument("--context", type=int, default=2, help="Adjacent slices kept above and below each lesion slice (Section 4.1)")
-    parser.add_argument("--labeled-ratio", type=float, default=None, help="Ignored (kept for old commands): pass --labeled-ratio to train.py instead")
     parser.add_argument("--max-patients", type=int, default=100, help="Number of usable LIDC patients to collect (default: 100)")
     parser.add_argument("--extra-lidc-train", type=int, default=0, help="Further usable LIDC patients added to the training split only (val/test unchanged)")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
