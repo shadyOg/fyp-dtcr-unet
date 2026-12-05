@@ -1,61 +1,62 @@
-"""Configuration file containing all hyperparameters for DTCR-U-Net training and evaluation.
+"""All training and model settings in one dataclass.
 
-Hyperparameters match the experimental protocol from Section 4 of the DTCR-U-Net paper.
+Defaults are the paper's values (Sec. 4.1 and 4.6). Settings we changed for our
+pipeline are passed on the command line by the Kaggle notebook; the values we
+actually used are listed in the right-hand comment as "ours: ...".
+Every checkpoint stores this config (`vars(cfg)`), so a trained model can
+always be rebuilt exactly (utils.load_model_from_checkpoint).
 """
 
 from dataclasses import dataclass
 from typing import Optional
+
 import torch
 
 
 @dataclass
 class DTCRConfig:
-    # Data parameters
-    data_dir: str = "data/processed"
-    image_size: Optional[int] = None  # train at this size (resized on load); None = the preprocessed size
-    context_slices: int = 2       # 2 adjacent slices above and below (5 slices total) per Section 4.1 line 849
-    num_workers: int = 2
-    labeled_ratio: float = 0.4    # 40% labeled, 60% unlabeled for semi-supervised training per Section 4.2
+    # ---- Data
+    data_dir: str = "data/processed"    # output of data/preprocessing.py
+    image_size: Optional[int] = None    # resize on load; None = keep preprocessed size   (ours: 512)
+    num_workers: int = 2                # DataLoader worker processes
+    labeled_ratio: float = 0.4          # share of training patients with labels          (ours: 1.0)
+    balance_power: float = 0.0          # dataset-balanced sampling, weight n_dataset^-p  (ours: 0.5)
 
-    # Training parameters (Section 4.1)
-    epochs: int = 80              # 80 epochs per paper Section 4.1
-    batch_size: int = 32          # Batch size 32 per paper Section 4.1
-    lr: float = 0.001             # Initial learning rate 0.001 per paper Section 4.1
-    weight_decay: float = 1e-4    # AdamW weight decay
-    min_lr: float = 1e-6          # Cosine Annealing minimum learning rate
+    # ---- Optimisation (paper Sec. 4.1)
+    epochs: int = 80                    #                                                  (ours: 25)
+    batch_size: int = 32                # per step; train.py --grad-accum multiplies it
+    lr: float = 0.001                   # AdamW initial learning rate
+    weight_decay: float = 1e-4          # AdamW weight decay
+    min_lr: float = 1e-6                # end of the cosine learning-rate schedule
+    encoder_lr_mult: float = 0.1        # learning-rate factor for the pretrained encoder
+    ema_decay: float = 0.0              # weight EMA, 0 = off                              (ours: 0.999)
 
-    # Loss hyperparameters (Section 3.1, Section 4.6 & Fig. 7)
-    beta: float = 0.5             # Gradient constraint weight for Supervised LSF loss (Section 4.6)
-    lambda1: float = 0.3          # Gradient consistency weight for Dual-Task Consistency loss (optimal per Fig. 7)
-    lambda2: float = 1.0          # Interaction enhancement weight for Dual-Task Consistency loss (Section 4.6)
-    lambda_context: float = 0.0   # Context-guided loss weight (0.0 matching Eq. 4 & Section 4.6)
+    # ---- Loss weights (paper Sec. 3.1, 4.6, Fig. 7)
+    beta: float = 0.5                   # gradient term of L_LSF (Eq. 9)
+    lambda1: float = 0.3                # L_grad weight inside L_DTC (Eq. 4)
+    lambda2: float = 1.0                # L_interact weight inside L_DTC (Eq. 4)
+    consistency_weight: float = 1.0     # final value of the lambda_d(t) ramp (Eq. 10)
+    dice_weight: float = 1.0            # Dice term of L_seg (Eq. 8)
+    bce_weight: float = 0.0             # BCE term of L_seg, 0 = paper's pure Dice         (ours: 1.0)
+    pos_weight: float = 20.0            # BCE weight of lesion pixels                      (ours: 1.0)
+    dice_mode: str = "hybrid"           # Dice pooling: batch | slice | hybrid (losses/seg_loss.py)
 
-    consistency_weight: float = 1.0 # Maximum of the ramp lambda_d(t); 1.0 reproduces Eq. 10
-    bce_weight: float = 0.0       # BCE loss weight (0.0 for pure Soft Dice per Eq. 8; >0 if compound loss)
-    dice_weight: float = 1.0      # Soft Dice weight (Eq. 8 primary objective)
-    dice_mode: str = "hybrid"     # Dice aggregation over a batch: batch | slice | hybrid (losses/seg_loss.py)
-    pos_weight: float = 20.0      # Positive lesion pixel weighting if BCE is used (balances 99.76% background)
-    use_focal: bool = False       # Use Focal Loss if BCE is enabled
-    fuse_val: bool = False        # Evaluate the segmentation head f1 alone (single forward pass)
-    val_threshold: float = 0.50   # Standard binarization threshold (Section 4.3)
+    # ---- Validation
+    tta: bool = True                    # horizontal-flip test-time augmentation
+    fuse_val: bool = False              # average both heads instead of seg head only
+    val_threshold: float = 0.50         # binarisation threshold during training
 
-    # Model architecture (Table 1: 18.65M parameters)
-    arch: str = "dtcr"            # "dtcr" (paper network) or "dtcr_resnet34" (ImageNet-pretrained encoder)
-    pretrained: bool = True       # load ImageNet weights for dtcr_resnet34
-    encoder_lr_mult: float = 0.1  # learning-rate factor for the pretrained encoder
-    tta: bool = True              # horizontal-flip test-time augmentation at validation / test
-    ema_decay: float = 0.0        # exponential moving average of weights (e.g. 0.999); 0 = off
-    balance_power: float = 0.0    # dataset-balanced sampling: weight n_dataset^-p (0 = off, 1 = equal)
-    in_channels: int = 1
-    n_classes: int = 1
-    base_channels: int = 64
-    num_stages: int = 4           # 4-stage encoder / 3-stage decoder (18.65M params per Table 1)
-    bilinear: bool = False
+    # ---- Model
+    arch: str = "dtcr"                  # "dtcr" (paper net) | "dtcr_resnet34"             (ours: dtcr_resnet34)
+    pretrained: bool = True             # ImageNet weights for dtcr_resnet34
+    in_channels: int = 1                # overwritten from the data (3 for 2.5D)
+    n_classes: int = 1                  # one output: lesion vs background
+    base_channels: int = 64             # paper net: channels of the first stage
+    num_stages: int = 4                 # paper net: 4 stages = 18.65 M parameters (Table 1)
+    bilinear: bool = False              # decoder upsampling: transposed conv (False) or bilinear
 
-    # Output & Checkpoint paths
+    # ---- Output & reproducibility
     checkpoint_dir: str = "checkpoints"
     output_dir: str = "outputs"
     seed: int = 42
-
-    # Hardware
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
