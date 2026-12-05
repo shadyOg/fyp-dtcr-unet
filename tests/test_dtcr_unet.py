@@ -51,7 +51,7 @@ def test_dtcr_unet_forward_backward():
     assert 0.5 <= (a_c.mean() / a_s.mean()).item() <= 2.0, "AEF attention weights are severely unbalanced"
 
     # 5. Verify Interaction Loss does NOT penalize correct lesion predictions
-    dtc_loss = DualTaskConsistencyLoss(lambda1=0.3, lambda2=1.0, lambda_context=0.0)
+    dtc_loss = DualTaskConsistencyLoss(lambda1=0.3, lambda2=1.0)
     # Correct prediction: lesion (prob=1.0, lsf=-1.0) and bg (prob=0.0, lsf=+1.0)
     f1_correct = torch.tensor([[[[1.0, 0.0]]]])
     f2_correct = torch.tensor([[[[-1.0, 1.0]]]])
@@ -66,7 +66,7 @@ def test_dtcr_unet_forward_backward():
     assert dice_fn(empty_pred, empty_targ).item() == 0.0, "Empty target with zero prediction got non-zero Dice loss"
 
     # 7. Loss computation & backward pass test with paper default components (Eq. 4 & 10)
-    criterion = DTCRTotalLoss(lambda1=0.3, lambda2=1.0, beta=0.5, lambda_context=0.0)
+    criterion = DTCRTotalLoss(lambda1=0.3, lambda2=1.0, beta=0.5)
     target_mask = (torch.rand(2, 1, 256, 256) > 0.5).float()
     target_lsf = torch.randn(2, 1, 256, 256).clamp(-1.0, 1.0)
     is_labeled = torch.tensor([True, False])
